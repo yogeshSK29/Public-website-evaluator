@@ -1,0 +1,59 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+backend/venv/
+backend/.venv/
+env/
+venv/
+.venv/
+ENV/
+.pytest_cache/
+backend/.pytest_cache/
+
+# Databases
+*.sqlite
+*.sqlite3
+*.db
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/
+.DS_Store
+Thumbs.db
+
+# Environment variables & secrets (keep *.env.example templates tracked)
+.env
+.env.*
+*.env.local
+*.env.*.local
+backend/.env
+frontend/.env
+!.env.example
+!backend/.env.example
+!frontend/.env.example
+
+# Local backups, archives & logs
+backups/
+*.zip
+*.bak
+*.log
+
+# Playwright & Browsers
+.playwright/
+test-results/
+playwright-report/
+
+# Reports
+backend/generated_reports/*.pdf
+*.pdf
+
+# IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
