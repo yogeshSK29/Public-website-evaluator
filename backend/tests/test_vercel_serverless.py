@@ -117,9 +117,18 @@ def test_runner_url_resolution_local_vs_vercel():
 
 
 def test_neon_postgres_url_normalization():
-    s = Settings(DATABASE_URL="postgres://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require")
-    assert s.DATABASE_URL.startswith("postgresql://")
-    assert "ep-demo-pooler.us-east-2.aws.neon.tech" in s.DATABASE_URL
+    s1 = Settings(DATABASE_URL="postgres://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require")
+    assert s1.DATABASE_URL.startswith("postgresql+psycopg://")
+    assert "ep-demo-pooler.us-east-2.aws.neon.tech" in s1.DATABASE_URL
+
+    s2 = Settings(DATABASE_URL="postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require")
+    assert s2.DATABASE_URL.startswith("postgresql+psycopg://")
+
+    s3 = Settings(DATABASE_URL="postgresql+psycopg://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require")
+    assert s3.DATABASE_URL.startswith("postgresql+psycopg://")
+
+    s_sqlite = Settings(DATABASE_URL="sqlite:///./accessibility_evaluator.db")
+    assert s_sqlite.DATABASE_URL.startswith("sqlite:///")
 
 
 def test_serverless_db_backed_scan_progress_across_instances():

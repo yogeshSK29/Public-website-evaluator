@@ -55,7 +55,9 @@ class Settings(BaseSettings):
     def normalize_database_url(cls, v: str) -> str:
         val = (v or "").strip()
         if val.startswith("postgres://"):
-            return "postgresql://" + val[len("postgres://"):]
+            return "postgresql+psycopg://" + val[len("postgres://"):]
+        if val.startswith("postgresql://"):
+            return "postgresql+psycopg://" + val[len("postgresql://"):]
         if val.startswith("sqlite:///./") or val.startswith("sqlite:////.") or val == "sqlite:///accessibility_evaluator.db":
             clean_name = val.split("sqlite:///")[-1].lstrip("./")
             target_path = BACKEND_DIR / clean_name
