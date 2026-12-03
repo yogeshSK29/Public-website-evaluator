@@ -46,24 +46,31 @@ class Settings(BaseSettings):
             return [origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip()]
         return v
 
-    # Database Configuration (SQLite default pointing to backend directory)
+    # Database Configuration (SQLite locally; Neon PostgreSQL in production via DATABASE_URL)
     DATABASE_URL: str = f"sqlite:///{DEFAULT_DB_PATH.as_posix()}"
     DB_ECHO: bool = False
 
     @field_validator("DATABASE_URL", mode="after")
     @classmethod
-    def resolve_sqlite_path(cls, v: str) -> str:
-        if v.startswith("sqlite:///./") or v.startswith("sqlite:////.") or v == "sqlite:///accessibility_evaluator.db":
-            clean_name = v.split("sqlite:///")[-1].lstrip("./")
+    def normalize_database_url(cls, v: str) -> str:
+        val = (v or "").strip()
+        if val.startswith("postgres://"):
+            return "postgresql://" + val[len("postgres://"):]
+        if val.startswith("sqlite:///./") or val.startswith("sqlite:////.") or val == "sqlite:///accessibility_evaluator.db":
+            clean_name = val.split("sqlite:///")[-1].lstrip("./")
             target_path = BACKEND_DIR / clean_name
             return f"sqlite:///{target_path.as_posix()}"
-        return v
+        return val
 
     # AI Integration (kept strictly in backend environment variables)
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-3.5-flash"
     AI_RECOMMENDATION_TIMEOUT_SECONDS: float = 5.0
     AI_COOLDOWN_SECONDS: int = 60
+
+    # Serverless Node.js Chromium Runner (used automatically on Vercel; unused in local dev)
+    SCAN_RUNNER_URL: str = ""
+    SCAN_RUNNER_SECRET: str = ""
 
     # Scanner Safety & Configurable Timeouts
     MAX_SCAN_TIMEOUT_SECONDS: int = 45

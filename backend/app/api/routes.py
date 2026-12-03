@@ -4,7 +4,7 @@ import time
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse
-from fastapi import APIRouter, Depends, HTTPException, status, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Response
 from sqlalchemy.orm import Session
 from sqlalchemy import text, desc, func
 from app.db.database import get_db, engine, Base
@@ -131,7 +131,7 @@ def get_scan_progress(job_id: str):
 
 
 @router.post("/scan", response_model=ScanResponse, tags=["Accessibility Scanner"])
-async def create_scan(request: ScanRequest, db: Session = Depends(get_db)):
+async def create_scan(request: ScanRequest, http_request: Request, db: Session = Depends(get_db)):
     """
     Initiates an automated WCAG accessibility scan on a public website using Playwright and axe-core.
     Deduplicates concurrent active scans, persists core findings before optional AI remediation,
@@ -197,7 +197,13 @@ async def create_scan(request: ScanRequest, db: Session = Depends(get_db)):
 
     try:
         try:
-            results = await run_accessibility_scan(clean_url, wcag_level, progress_cb=_on_progress)
+            req_origin = str(http_request.base_url).rstrip("/") if http_request else None
+            results = await run_accessibility_scan(
+                clean_url,
+                wcag_level,
+                progress_cb=_on_progress,
+                request_origin=req_origin,
+            )
         except ValueError as val_err:
             logger.warning(f"URL validation rejected for {clean_url}: {str(val_err)}")
             scan_progress.fail(job_id, str(val_err))

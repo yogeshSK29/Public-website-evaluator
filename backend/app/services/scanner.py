@@ -7,13 +7,13 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 from typing import Dict, Any, List, Optional, Callable
-from playwright.sync_api import sync_playwright, Browser, Playwright
+import httpx
 from app.core.security import is_safe_public_url
 from app.core.config import settings
 
 logger = logging.getLogger("accessibility_evaluator.scanner")
 
-# Path to axe.min.js script
+# Path to axe.min.js script (used by local Python Playwright runner)
 AXE_PATH = os.path.join(os.path.dirname(__file__), "axe.min.js")
 _AXE_SCRIPT_CACHE: Optional[str] = None
 
@@ -89,21 +89,21 @@ def _is_blocked_third_party(req_url: str, target_host: str) -> bool:
 class _PlaywrightBrowserManager:
     """
     Manages a persistent, reusable Chromium instance bound to a single dedicated
-    worker thread. Eliminates repeated cold Chromium launches (~2s/scan) while
-    isolating every scan in its own fresh BrowserContext that is always closed.
+    worker thread for local development. Playwright is lazy-imported so this module
+    can run inside slim Vercel Python Functions (where Playwright is not installed).
     """
 
     def __init__(self) -> None:
         self._executor: Optional[ThreadPoolExecutor] = None
-        self._playwright: Optional[Playwright] = None
-        self._browser: Optional[Browser] = None
+        self._playwright = None
+        self._browser = None
 
     def _get_executor(self) -> ThreadPoolExecutor:
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="playwright-browser")
         return self._executor
 
-    def ensure_browser(self) -> Browser:
+    def ensure_browser(self):
         """Must ONLY be called on the dedicated Playwright worker thread."""
         if self._browser is not None:
             try:
@@ -112,6 +112,8 @@ class _PlaywrightBrowserManager:
             except Exception:
                 pass
             self._close_on_worker()
+
+        from playwright.sync_api import sync_playwright
 
         logger.info("Launching reusable headless Chromium browser instance...")
         self._playwright = sync_playwright().start()
@@ -189,13 +191,146 @@ def calculate_score(critical: int, serious: int, moderate: int, minor: int, pass
     return round(score, 1)
 
 
+def _normalize_runner_result(payload: Dict[str, Any], fallback_url: str) -> Dict[str, Any]:
+    """
+    Validates and normalizes JSON returned by the Vercel Node.js Chromium runner
+    so its structure is 100% identical to local `_execute_sync_scan()`.
+    """
+    url = payload.get("url") or fallback_url
+    domain = payload.get("domain") or urlparse(url).netloc
+    critical = int(payload.get("critical_count", 0))
+    serious = int(payload.get("serious_count", 0))
+    moderate = int(payload.get("moderate_count", 0))
+    minor = int(payload.get("minor_count", 0))
+    passed = int(payload.get("passed_count", 0))
+
+    raw_violations = payload.get("violations") or []
+    normalized_violations: List[Dict[str, Any]] = []
+    for v in raw_violations:
+        impact = str(v.get("impact") or v.get("severity") or "minor").lower()
+        normalized_violations.append({
+            "rule_id": str(v.get("rule_id") or "unknown"),
+            "title": str(v.get("title") or v.get("rule_id") or "Accessibility Violation"),
+            "description": str(v.get("description") or ""),
+            "impact": impact,
+            "wcag_criteria": str(v.get("wcag_criteria") or "WCAG 2.2"),
+            "affected_element": str(v.get("affected_element") or "Document DOM"),
+            "html_snippet": str(v.get("html_snippet") or "")[:600],
+            "help_url": str(v.get("help_url") or ""),
+            "severity": str(v.get("severity") or impact).lower(),
+        })
+
+    score = calculate_score(critical, serious, moderate, minor, passed)
+    timings = payload.get("timings") if isinstance(payload.get("timings"), dict) else {}
+
+    return {
+        "url": url,
+        "domain": domain,
+        "accessibility_score": score,
+        "total_violations": len(normalized_violations),
+        "critical_count": critical,
+        "serious_count": serious,
+        "moderate_count": moderate,
+        "minor_count": minor,
+        "passed_count": passed,
+        "scan_status": str(payload.get("scan_status") or "completed"),
+        "violations": normalized_violations,
+        "timings": timings,
+    }
+
+
+def _resolve_node_runner_url(request_origin: Optional[str] = None) -> Optional[str]:
+    """
+    Determines whether to delegate scanning to the Vercel Node.js Chromium runner
+    (`api/scan-runner.mjs`). Returns None in local dev so local Playwright is used.
+    """
+    explicit = (settings.SCAN_RUNNER_URL or "").strip()
+    if explicit:
+        return explicit
+
+    if not os.environ.get("VERCEL"):
+        return None
+
+    if request_origin:
+        return f"{request_origin.rstrip('/')}/api/scan-runner"
+
+    vercel_host = (
+        os.environ.get("VERCEL_PROJECT_PRODUCTION_URL")
+        or os.environ.get("VERCEL_URL")
+        or ""
+    ).strip()
+    if vercel_host:
+        if not vercel_host.startswith(("http://", "https://")):
+            vercel_host = f"https://{vercel_host}"
+        return f"{vercel_host.rstrip('/')}/api/scan-runner"
+
+    return None
+
+
+async def _run_remote_node_scan(
+    url: str,
+    wcag_level: str,
+    runner_url: str,
+    progress_cb: Optional[Callable[[str, str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Dispatches the headless Chromium + axe-core evaluation to the Vercel Node.js
+    serverless runner (`api/scan-runner.mjs`) using @sparticuz/chromium.
+    """
+    def _emit(stage: str, detail: str) -> None:
+        if progress_cb:
+            try:
+                progress_cb(stage, detail)
+            except Exception:
+                pass
+
+    nav_timeout_ms = max(5, min(settings.NAVIGATION_TIMEOUT_SECONDS, settings.MAX_SCAN_TIMEOUT_SECONDS)) * 1000
+    axe_timeout_ms = max(5, settings.AXE_TIMEOUT_SECONDS) * 1000
+    hydration_wait_ms = max(150, min(settings.HYDRATION_WAIT_MS, 1000))
+    total_http_timeout = max(30.0, (nav_timeout_ms + axe_timeout_ms) / 1000.0 + 15.0)
+
+    headers = {"Content-Type": "application/json"}
+    runner_secret = (settings.SCAN_RUNNER_SECRET or os.environ.get("SCAN_RUNNER_SECRET") or "").strip()
+    if runner_secret:
+        headers["X-AccessPulse-Runner-Token"] = runner_secret
+
+    bypass_secret = (os.environ.get("VERCEL_AUTOMATION_BYPASS_SECRET") or "").strip()
+    if bypass_secret:
+        headers["x-vercel-protection-bypass"] = bypass_secret
+
+    payload = {
+        "url": url,
+        "wcag_level": wcag_level,
+        "nav_timeout_ms": nav_timeout_ms,
+        "hydration_wait_ms": hydration_wait_ms,
+        "axe_timeout_ms": axe_timeout_ms,
+    }
+
+    _emit("initializing_browser", "Dispatching headless Chromium audit to serverless runner...")
+    logger.info(f"Dispatching scan for {url} to Node.js Chromium runner: {runner_url}")
+
+    _emit("running_axe", f"Loading webpage and executing WCAG 2.2 Level {wcag_level.upper()} axe-core checks...")
+    async with httpx.AsyncClient(timeout=total_http_timeout) as client:
+        response = await client.post(runner_url, json=payload, headers=headers)
+
+    if response.status_code != 200:
+        try:
+            err_detail = response.json().get("detail") or response.text[:300]
+        except Exception:
+            err_detail = response.text[:300]
+        raise RuntimeError(f"Serverless browser runner failed (HTTP {response.status_code}): {err_detail}")
+
+    _emit("processing_violations", "Structuring accessibility violations and calculating compliance score...")
+    return _normalize_runner_result(response.json(), url)
+
+
 def _execute_sync_scan(
     url: str,
     wcag_level: str = "AA",
     progress_cb: Optional[Callable[[str, str], None]] = None,
 ) -> Dict[str, Any]:
     """
-    Synchronous worker executed on the dedicated Playwright browser thread.
+    Synchronous worker executed on the dedicated Playwright browser thread (local dev).
     Reuses the warm Chromium process with an isolated BrowserContext per scan.
     """
     def _emit(stage: str, detail: str) -> None:
@@ -208,7 +343,6 @@ def _execute_sync_scan(
     t_total_start = time.perf_counter()
     axe_script = _get_axe_script()
 
-    # Determine WCAG tags based on standard (preserve full WCAG 2.2 rule scope)
     tags = ['wcag2a', 'wcag21a']
     if wcag_level.upper() == 'AA':
         tags.extend(['wcag2aa', 'wcag21aa', 'wcag22aa'])
@@ -228,8 +362,6 @@ def _execute_sync_scan(
     page = context.new_page()
     t_browser_init = time.perf_counter() - t_browser_start
 
-    # Route filter: abort heavy media streams and third-party ad/tracker scripts
-    # without blocking target site HTML, stylesheets, fonts, images, or first-party scripts
     def _route_filter(route):
         try:
             req = route.request
@@ -263,7 +395,6 @@ def _execute_sync_scan(
             except Exception:
                 body_len = 0
 
-            # If DOM loaded partially despite timeout, proceed with accessibility evaluation
             if "timeout" in err_str and body_len > 150:
                 logger.warning(
                     f"Navigation timed out for {url}, but DOM contains {body_len} bytes. "
@@ -273,17 +404,14 @@ def _execute_sync_scan(
                 raise nav_err
         t_nav = time.perf_counter() - t_nav_start
 
-        # Smart page-readiness wait: wait briefly for load/hydration rather than a blind 2s sleep
         _emit("preparing_analysis", "Waiting for page layout readiness and injecting axe-core...")
         t_ready_start = time.perf_counter()
         settle_ms = max(150, min(settings.HYDRATION_WAIT_MS, 1000))
         try:
             page.wait_for_load_state("load", timeout=settle_ms)
         except Exception:
-            # Do not fail or hang if slow third-party resources haven't triggered window.onload
             pass
 
-        # If page appears to be an unhydrated SPA shell (very little visible text), wait briefly for content
         try:
             text_len = page.evaluate(
                 "() => document.body && document.body.innerText ? document.body.innerText.trim().length : 0"
@@ -300,11 +428,9 @@ def _execute_sync_scan(
         except Exception:
             pass
 
-        # Inject cached axe-core library
         page.evaluate(axe_script)
         t_ready = time.perf_counter() - t_ready_start
 
-        # Execute full WCAG axe-core evaluation (preserving all rules; only collecting violations & passes)
         _emit("running_axe", f"Evaluating DOM against WCAG 2.2 Level {wcag_level.upper()} rules...")
         logger.info(f"Executing axe.run() on {url} targeting tags: {tags}")
         t_axe_start = time.perf_counter()
@@ -335,7 +461,6 @@ def _execute_sync_scan(
         logger.error(f"Playwright scan error on {url}: {traceback.format_exc()}")
         raise RuntimeError(f"Webpage audit failed: {str(exc)}")
     finally:
-        # Always clean up page and isolated context (shared browser remains clean and ready)
         try:
             page.unroute("**/*")
         except Exception:
@@ -349,7 +474,6 @@ def _execute_sync_scan(
         except Exception:
             pass
 
-    # Process and structure raw axe findings
     _emit("processing_violations", "Structuring accessibility violations and calculating compliance score...")
     raw_violations = axe_results.get("violations", [])
     raw_passes = axe_results.get("passes", [])
@@ -367,11 +491,9 @@ def _execute_sync_scan(
         description = item.get("description", "")
         help_url = item.get("helpUrl", "")
 
-        # Extract WCAG success criteria tags
         wcag_tags = [t for t in item.get("tags", []) if t.startswith("wcag")]
         wcag_criteria = ", ".join(wcag_tags).upper() if wcag_tags else "WCAG 2.2"
 
-        # Count severity
         if impact == "critical":
             critical_count += 1
         elif impact == "serious":
@@ -381,10 +503,9 @@ def _execute_sync_scan(
         else:
             minor_count += 1
 
-        # Extract affected elements from nodes
         nodes = item.get("nodes", [])
         if nodes:
-            for node in nodes[:3]:  # Top 3 element instances per rule
+            for node in nodes[:3]:
                 target = " ".join(node.get("target", []))
                 html = node.get("html", "")
                 processed_violations.append({
@@ -453,18 +574,24 @@ async def run_accessibility_scan(
     url: str,
     wcag_level: str = "AA",
     progress_cb: Optional[Callable[[str, str], None]] = None,
+    request_origin: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Executes a real automated accessibility audit on a public website.
-    Dispatches to the dedicated single-thread Playwright browser worker so
-    Chromium is safely reused without cross-thread greenlet errors.
+    - Locally: runs Python Playwright + Chromium on a dedicated reusable worker thread.
+    - On Vercel (or when SCAN_RUNNER_URL is set): delegates browser execution to
+      the Vercel Node.js runner (`api/scan-runner.mjs`) powered by @sparticuz/chromium.
     """
-    # 1. SSRF & Security Validation
+    # 1. SSRF & Security Validation (always enforced before any browser launch)
     is_safe, error_msg = is_safe_public_url(url, block_private_ips=settings.BLOCK_PRIVATE_IPS)
     if not is_safe:
         raise ValueError(f"URL Security Error: {error_msg}")
 
-    # 2. Execute scan on dedicated Playwright worker thread
+    # 2. Serverless Node.js runner on Vercel; local Playwright worker otherwise
+    runner_url = _resolve_node_runner_url(request_origin=request_origin)
+    if runner_url:
+        return await _run_remote_node_scan(url, wcag_level, runner_url, progress_cb=progress_cb)
+
     loop = asyncio.get_running_loop()
     future = _browser_manager.submit(_execute_sync_scan, url, wcag_level, progress_cb)
     return await asyncio.wrap_future(future, loop=loop)

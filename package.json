@@ -1,0 +1,14 @@
+{
+  "name": "accesspulse-vercel",
+  "private": true,
+  "version": "1.0.0",
+  "description": "AccessPulse Vercel deployment workspace (Node.js Chromium axe-core runner + Vite frontend build)",
+  "scripts": {
+    "build": "cd frontend && npm ci && npm run build"
+  },
+  "dependencies": {
+    "@sparticuz/chromium": "^131.0.1",
+    "axe-core": "^4.10.2",
+    "playwright-core": "^1.49.0"
+  }
+}

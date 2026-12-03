@@ -2,7 +2,7 @@
 SQLAlchemy ORM models definition for Digital Accessibility Evaluator.
 Includes models for Website, Scan, Violation, and AIRecommendation.
 """
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Text
+from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Text, Boolean
 from sqlalchemy.orm import relationship
 from datetime import datetime, timezone
 from app.db.database import Base
@@ -72,3 +72,20 @@ class AIRecommendation(Base):
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     violation = relationship("Violation", back_populates="ai_recommendation")
+
+
+class ScanJob(Base):
+    """Lightweight scan progress record enabling cross-instance polling on serverless (Vercel)."""
+    __tablename__ = "scan_jobs"
+
+    job_id = Column(String(128), primary_key=True, index=True)
+    url = Column(String(1024), nullable=False)
+    stage = Column(String(64), nullable=False, default="initializing_browser")
+    completed_stages_json = Column(Text, nullable=False, default="[]")
+    status = Column(String(32), nullable=False, default="running")
+    detail = Column(Text, nullable=True)
+    ai_slow = Column(Boolean, nullable=False, default=False)
+    error = Column(Text, nullable=True)
+    timings_json = Column(Text, nullable=False, default="{}")
+    started_at = Column(Float, nullable=False)
+    updated_at = Column(Float, nullable=False)

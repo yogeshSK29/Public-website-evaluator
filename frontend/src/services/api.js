@@ -10,8 +10,8 @@ export const API_BASE_URL = rawApiBase
 const rawDocsUrl = (import.meta.env.VITE_API_DOCS_URL || '').trim();
 const backendOrigin = rawApiBase
   ? rawApiBase.replace(/\/api$/, '')
-  : 'http://127.0.0.1:8000';
-export const API_DOCS_URL = rawDocsUrl || `${backendOrigin}/docs`;
+  : (import.meta.env.PROD ? '' : 'http://127.0.0.1:8000');
+export const API_DOCS_URL = rawDocsUrl || (backendOrigin ? `${backendOrigin}/docs` : '/docs');
 
 const api = axios.create({
   baseURL: API_BASE_URL,
